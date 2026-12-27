@@ -197,6 +197,68 @@ out=$(run_preflight)
 assert_kv MCP_CONFIGURED no "$out"
 assert_status NOT_CONFIGURED "$out"
 
+test_case "config: the kebab-case --auto-connect counts, and the negated flag does not"
+ready_chrome
+printf '%s\n' '{"mcpServers":{"chrome-devtools":{"command":"npx","args":["chrome-devtools-mcp@latest","--auto-connect"]}}}' > "$SANDBOX/project/.mcp.json"
+assert_kv MCP_CONFIGURED yes "$(run_preflight)"
+for flag in --no-autoConnect --no-auto-connect; do
+  printf '{"mcpServers":{"chrome-devtools":{"command":"npx","args":["chrome-devtools-mcp@latest","%s"]}}}\n' "$flag" > "$SANDBOX/project/.mcp.json"
+  assert_kv MCP_CONFIGURED no "$(run_preflight)"
+done
+
+test_case "config: opencode.jsonc is detected in the project and in the global directory"
+ready_chrome
+printf '%s\n' '{' '  // drives my browser' '  "mcp":{"chrome-devtools":{"type":"local","command":["npx","chrome-devtools-mcp@latest","--autoConnect"]}},' '}' > "$SANDBOX/project/opencode.jsonc"
+assert_kv MCP_CONFIG_FILE ./opencode.jsonc "$(run_preflight)"
+mkdir -p "$HOME/.config/opencode"
+mv "$SANDBOX/project/opencode.jsonc" "$HOME/.config/opencode/opencode.jsonc"
+assert_kv MCP_CONFIG_FILE "$HOME/.config/opencode/opencode.jsonc" "$(run_preflight)"
+
+test_case "config: under Claude Code another agent's config does not count"
+ready_chrome
+mkdir -p "$HOME/.config/opencode"
+write_mcp_json "$HOME/.config/opencode/opencode.json"
+for f in opencode.json opencode.jsonc .cursor/mcp.json .vscode/mcp.json; do write_mcp_json "$SANDBOX/project/$f"; done
+out=$(CLAUDECODE=1 run_preflight)
+assert_kv MCP_CONFIG_FILE none "$out"
+assert_status NOT_CONFIGURED "$out"
+write_mcp_json "$SANDBOX/project/.mcp.json"
+assert_kv MCP_CONFIG_FILE ./.mcp.json "$(CLAUDECODE=1 run_preflight)"
+
+# write_channel_json CHANNEL_ARGS — a .mcp.json whose chrome-devtools entry ends
+# with CHANNEL_ARGS, beside another server with a --channel of its own.
+write_channel_json() {
+  printf '{"mcpServers":{"chrome-devtools":{"command":"npx","args":["-y","chrome-devtools-mcp@latest","--autoConnect"%s]},\n"other":{"command":"x","args":["--channel","dev"]}}}\n' "$1" > "$SANDBOX/project/.mcp.json"
+}
+beta_chrome() {
+  fake_chrome "$CHROMEAGENT_ROOT/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta" "Google Chrome 146.0.7400.1 beta"
+}
+
+test_case "config: the configured channel is the one probed"
+ready_chrome
+beta_chrome
+stub_cmd pgrep 'case "$2" in *Beta*) exit 0 ;; esac; exit 1'
+for args in ', "--channel",\n "beta"' ', "--channel=beta"'; do
+  write_channel_json "$(printf "$args")"
+  out=$(run_preflight)
+  assert_kv CHROME_CHANNEL beta "$out"
+  assert_kv CHROME_RUNNING yes "$out"
+  assert_kv MCP_CONFIGURED yes "$out"
+done
+write_channel_json ''
+assert_kv CHROME_CHANNEL stable "$(run_preflight)"
+
+test_case "config: an entry for a channel that is not installed does not count"
+stub_cmd uname 'echo Darwin'
+stub_cmd npx 'exit 0'
+beta_chrome
+write_channel_json ''
+out=$(run_preflight)
+assert_kv CHROME_CHANNEL beta "$out"
+assert_kv MCP_CONFIG_FILE ./.mcp.json "$out"
+assert_kv MCP_CONFIGURED no "$out"
+assert_status NOT_CONFIGURED "$out"
+
 test_case "config: .vscode/mcp.json is detected"
 ready_chrome
 write_mcp_json "$SANDBOX/project/.vscode/mcp.json"
@@ -257,6 +319,15 @@ link_host_tool node
 write_claude_json "$HOME/.claude.json" '{"chrome-devtools":{"command":"npx","args":["chrome-devtools-mcp@latest","--isolated"]}}' '{}'
 out=$(run_preflight)
 assert_kv MCP_CONFIGURED no "$out"
+
+test_case "config: the channel of a server in ~/.claude.json is honoured"
+ready_chrome
+beta_chrome
+link_host_tool node
+write_claude_json "$HOME/.claude.json" '{"chrome-devtools":{"command":"npx","args":["chrome-devtools-mcp@latest","--autoConnect","--channel","beta"]}}' '{}'
+out=$(run_preflight)
+assert_kv CHROME_CHANNEL beta "$out"
+assert_kv MCP_CONFIGURED yes "$out"
 
 test_case "config: CLAUDE_CONFIG_DIR relocates ~/.claude.json"
 ready_chrome
@@ -332,6 +403,10 @@ configured_chrome() {
 }
 
 profile_dir() { printf '%s/Library/Application Support/Google/Chrome\n' "$HOME"; }
+port_file() {
+  mkdir -p "$(profile_dir)"
+  printf '9333\n/devtools/browser/abc\n' > "$(profile_dir)/DevToolsActivePort"
+}
 
 test_case "runtime: no chrome process is CHROME_NOT_RUNNING"
 configured_chrome
@@ -360,13 +435,14 @@ assert_kv DEBUG_PORT 9333 "$out"
 assert_kv DEBUG_REACHABLE yes "$out"
 assert_status READY "$out"
 
-test_case "runtime: with no port file the probe falls back to 9222"
+test_case "runtime: an answer on 9222 with no port file is some other program, not READY"
 configured_chrome
 stub_cmd pgrep 'echo 4321'
 stub_cmd curl 'printf 200'
 out=$(run_preflight)
 assert_kv DEBUG_PORT 9222 "$out"
-assert_status READY "$out"
+assert_kv DEBUG_REACHABLE yes "$out"
+assert_status NEEDS_OPT_IN "$out"
 
 test_case "runtime: no http client plus a port file is READY with unknown reachability"
 configured_chrome
@@ -399,6 +475,7 @@ proxy_sensitive='if [ -n "${http_proxy:-}${HTTP_PROXY:-}${all_proxy:-}${ALL_PROX
 
 test_case "runtime: curl probes the port directly when a proxy is configured"
 configured_chrome
+port_file
 proxy_env
 stub_cmd pgrep 'echo 4321'
 stub_cmd curl "$proxy_sensitive printf 000; exit 5; fi; printf 200"
@@ -409,6 +486,7 @@ assert_status READY "$out"
 
 test_case "runtime: wget probes the port directly when a proxy is configured"
 configured_chrome
+port_file
 proxy_env
 stub_cmd pgrep 'echo 4321'
 stub_cmd wget "$proxy_sensitive exit 4; fi; exit 0"
@@ -425,6 +503,7 @@ no_proxy_exit() { printf 'case " $* " in *" --no-proxy "*) exit %s ;; esac' "$1"
 
 test_case "runtime: wget bypasses a wgetrc proxy that survives the environment"
 configured_chrome
+port_file
 stub_cmd pgrep 'echo 4321'
 # The proxy answers 200 for everything; chrome itself is dead. Only --no-proxy
 # reaches the real loopback, so anything else is a false READY.
@@ -435,6 +514,7 @@ assert_status NEEDS_OPT_IN "$out"
 
 test_case "runtime: wget without --no-proxy support still probes via the environment"
 configured_chrome
+port_file
 stub_cmd pgrep 'echo 4321'
 stub_cmd wget "$busybox_wget_help; $(no_proxy_exit 3); $proxy_sensitive exit 4; fi; exit 0"
 out=$(run_preflight)
@@ -524,6 +604,7 @@ assert_status READY "$out"
 
 test_case "runtime: wget maps a clean fetch to yes and a transport failure to no"
 configured_chrome
+port_file
 stub_cmd pgrep 'echo 4321'
 stub_cmd wget 'exit 0'
 out=$(run_preflight)
@@ -546,6 +627,7 @@ assert_status READY "$out"
 
 test_case "runtime: node maps a 200 to yes and an error to no"
 configured_chrome
+port_file
 stub_cmd pgrep 'echo 4321'
 stub_cmd node 'exit 0'
 out=$(run_preflight)
@@ -599,6 +681,26 @@ stub_cmd curl 'printf 000; exit 7'
 out=$(run_preflight)
 assert_kv CHROME_RUNNING yes "$out"
 assert_status NEEDS_OPT_IN "$out"
+
+test_case "runtime: linux chrome is found by the binary its launcher execs"
+stub_cmd uname 'echo Linux'
+stub_cmd npx 'exit 0'
+stub_cmd google-chrome-stable 'echo "Google Chrome 145.0.7300.20"'
+fake_ps "$CHROMEAGENT_ROOT/opt/google/chrome/chrome --type=zygote"
+assert_kv CHROME_RUNNING yes "$(run_preflight)"
+fake_ps "$CHROMEAGENT_ROOT/opt/google/chrome/chrome_crashpad_handler --monitor-self" \
+        "$CHROMEAGENT_ROOT/opt/google/chrome-beta/chrome" \
+        '/opt/brave.com/brave/brave'
+assert_kv CHROME_RUNNING no "$(run_preflight)"
+
+test_case "runtime: the ps fallback finds the linux binary too"
+stub_cmd uname 'echo Linux'
+stub_cmd npx 'exit 0'
+stub_cmd google-chrome-beta 'echo "Google Chrome 146.0.7400.1 beta"'
+stub_cmd ps "echo ' 4321 ?  Sl  0:01 $CHROMEAGENT_ROOT/opt/google/chrome-beta/chrome'"
+out=$(run_preflight)
+assert_kv CHROME_CHANNEL beta "$out"
+assert_kv CHROME_RUNNING yes "$out"
 
 # runnerless_chrome — a modern Chrome at the macOS stable path and, deliberately,
 # no runner stub: the state the Windows report was filed from.

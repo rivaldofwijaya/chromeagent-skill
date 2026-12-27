@@ -49,19 +49,20 @@ function Get-ChromeCandidates {
   }
 }
 
-function Get-ChromeInfo {
+# Returns the install on $channel, the one the server attaches to; with it
+# absent, the most-preferred install.
+function Get-ChromeInfo([string]$channel) {
   if ($env:CHROMEAGENT_FAKE_CHROME) {
     $p = $env:CHROMEAGENT_FAKE_CHROME -split '\|'
     return [pscustomobject]@{ Channel=$p[0]; Path=$p[1]; Version=$p[2]; UserDataDir=$p[3] }
   }
-  foreach ($c in Get-ChromeCandidates) {
-    if (Test-Path -LiteralPath $c.Path) {
-      $v = (Get-Item -LiteralPath $c.Path).VersionInfo.ProductVersion
-      if (-not $v) { $v = 'unknown' }
-      return [pscustomobject]@{ Channel=$c.Channel; Path=$c.Path; Version=$v; UserDataDir=$c.UserDataDir }
-    }
-  }
-  return $null
+  $installed = @(Get-ChromeCandidates | Where-Object { Test-Path -LiteralPath $_.Path })
+  $c = $installed | Where-Object { $_.Channel -eq $channel } | Select-Object -First 1
+  if (-not $c) { $c = $installed | Select-Object -First 1 }
+  if (-not $c) { return $null }
+  $v = (Get-Item -LiteralPath $c.Path).VersionInfo.ProductVersion
+  if (-not $v) { $v = 'unknown' }
+  return [pscustomobject]@{ Channel=$c.Channel; Path=$c.Path; Version=$v; UserDataDir=$c.UserDataDir }
 }
 
 function Get-Major([string]$v) {
@@ -133,6 +134,17 @@ function Test-RunningAsPlugin {
   return $r.StartsWith($p, $cmp)
 }
 
+# Mirrors config_has_server and config_channel in preflight.sh. On a match,
+# records the entry's --channel (stable when it has none).
+function Test-ServerText([string]$t) {
+  if ($t -cnotmatch 'chrome-devtools' -or $t -cnotmatch '--(autoConnect|auto-connect)') { return $false }
+  $script:ConfigChannel = 'stable'
+  if (($t -replace '\s', '') -cmatch 'chrome-devtools[^\]]*"--channel[=",]*([a-z]+)"') {
+    $script:ConfigChannel = $Matches[1]
+  }
+  return $true
+}
+
 function Get-ConfigFile {
   # Mirrors scan_config in preflight.sh: under Claude Code, a plugin install's
   # own manifest provides the server and no config file is written. A clone
@@ -140,21 +152,22 @@ function Get-ConfigFile {
   if (($env:CLAUDECODE -eq '1') -and (Test-RunningAsPlugin)) {
     $manifest = Join-Path $PSScriptRoot '../../../.claude-plugin/plugin.json'
     if (Test-Path -LiteralPath $manifest) {
-      $t = Get-Content -LiteralPath $manifest -Raw
-      if ($t -cmatch 'chrome-devtools' -and $t -cmatch 'autoConnect') {
+      if (Test-ServerText (Get-Content -LiteralPath $manifest -Raw)) {
         return (Resolve-Path -LiteralPath $manifest).ProviderPath
       }
     }
   }
-  $paths = @(
-    './.mcp.json', './.vscode/mcp.json', './.cursor/mcp.json', './opencode.json',
-    (Join-Path $UserHome '.config/opencode/opencode.json')
-  )
+  $paths = @('./.mcp.json')
+  # Claude Code reads none of these, so under it they prove nothing.
+  if ($env:CLAUDECODE -ne '1') {
+    $paths += @(
+      './.vscode/mcp.json', './.cursor/mcp.json', './opencode.json', './opencode.jsonc',
+      (Join-Path $UserHome '.config/opencode/opencode.json'),
+      (Join-Path $UserHome '.config/opencode/opencode.jsonc')
+    )
+  }
   foreach ($p in $paths) {
-    if (Test-Path -LiteralPath $p) {
-      $t = Get-Content -LiteralPath $p -Raw
-      if ($t -cmatch 'chrome-devtools' -and $t -cmatch 'autoConnect') { return $p }
-    }
+    if ((Test-Path -LiteralPath $p) -and (Test-ServerText (Get-Content -LiteralPath $p -Raw))) { return $p }
   }
   $claudeDir = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { $UserHome }
   $claudeJson = Join-Path $claudeDir '.claude.json'
@@ -165,13 +178,12 @@ function Get-ConfigFile {
 function Test-ServerMap($servers) {
   if (-not $servers) { return $false }
   foreach ($s in $servers.PSObject.Properties) {
-    $t = $s.Name + ($s.Value | ConvertTo-Json -Depth 10 -Compress)
-    if ($t -cmatch 'chrome-devtools' -and $t -cmatch 'autoConnect') { return $true }
+    if (Test-ServerText ($s.Name + ($s.Value | ConvertTo-Json -Depth 10 -Compress))) { return $true }
   }
   return $false
 }
 
-# Mirrors claude_config_has_server in preflight.sh: user scope is the top-level
+# Mirrors claude_config_channel in preflight.sh: user scope is the top-level
 # mcpServers, local scope is projects[<cwd>].mcpServers. The file holds every
 # project's local scope, so it is parsed rather than matched as text.
 function Test-ClaudeConfig([string]$path) {
@@ -197,7 +209,9 @@ $udd = ''
 # Mirrors preflight.sh: Chrome discovery is unconditional. A missing runner is
 # not evidence about Chrome, and $status still tests $runner[0] first, so this
 # changes diagnostic fields only.
-$chrome = Get-ChromeInfo
+$script:ConfigChannel = 'stable'
+$cfg = Get-ConfigFile
+$chrome = Get-ChromeInfo $script:ConfigChannel
 if ($chrome) {
   $version = $chrome.Version
   $major = Get-Major $version
@@ -206,7 +220,8 @@ if ($chrome) {
 $running = if (Get-Process -Name 'chrome' -ErrorAction SilentlyContinue) { 'yes' } else { 'no' }
 $port    = Get-DebugPort $udd
 $reach   = if ($running -eq 'yes') { Get-DebugReachable $port } else { 'no' }
-$cfg     = Get-ConfigFile
+# An entry for a channel that is not installed does not count as configured.
+$configured = [bool]$cfg -and (-not $chrome -or $chrome.Channel -eq $script:ConfigChannel)
 
 "PLATFORM=windows"
 "RUNNER=$($runner[0])"
@@ -221,17 +236,16 @@ $cfg     = Get-ConfigFile
 "DEBUG_PORT=$port"
 "DEBUG_REACHABLE=$reach"
 "MCP_CONFIG_FILE=$(if ($cfg) { $cfg } else { 'none' })"
-"MCP_CONFIGURED=$(if ($cfg) { 'yes' } else { 'no' })"
+"MCP_CONFIGURED=$(if ($configured) { 'yes' } else { 'no' })"
 
 $status =
   if ($runner[0] -eq 'none') { 'NODE_MISSING' }
   elseif (-not $chrome) { 'CHROME_MISSING' }
   elseif ($major -lt $CHROME_MIN_MAJOR) { 'CHROME_TOO_OLD' }
-  elseif (-not $cfg) { 'NOT_CONFIGURED' }
+  elseif (-not $configured) { 'NOT_CONFIGURED' }
   elseif ($running -eq 'no') { 'CHROME_NOT_RUNNING' }
-  elseif ($reach -eq 'yes') { 'READY' }
-  elseif ($reach -eq 'optin' -and $script:PortFileFound) { 'READY' }
-  elseif ($reach -eq 'unknown' -and $script:PortFileFound) { 'READY' }
+  # --autoConnect finds Chrome through DevToolsActivePort and nothing else.
+  elseif ($reach -ne 'no' -and $script:PortFileFound) { 'READY' }
   else { 'NEEDS_OPT_IN' }
 "STATUS=$status"
 exit 0

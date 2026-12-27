@@ -73,6 +73,7 @@ chrome_candidates() {
       printf 'stable|%s/opt/google/chrome/chrome|%s/.config/google-chrome\n' "$ROOT" "$HOME"
       printf 'beta|google-chrome-beta|%s/.config/google-chrome-beta\n' "$HOME"
       printf 'dev|google-chrome-unstable|%s/.config/google-chrome-unstable\n' "$HOME"
+      printf 'canary|google-chrome-canary|%s/.config/google-chrome-canary\n' "$HOME"
       printf 'chromium|%s/snap/bin/chromium|%s/snap/chromium/common/chromium\n' "$ROOT" "$HOME"
       printf 'chromium|chromium|%s/.config/chromium\n' "$HOME"
       printf 'chromium|chromium-browser|%s/.config/chromium\n' "$HOME"
@@ -139,7 +140,7 @@ chrome_version() {
   printf '%s\n' "$v"
 }
 
-# Prints the first found candidate; prints nothing when no candidate is found.
+# Prints every installed candidate, most-preferred first; nothing when none is.
 find_chrome() {
   chrome_candidates "$1" | while IFS='|' read -r ch bin udd; do
     [ -n "$bin" ] || continue
@@ -148,7 +149,6 @@ find_chrome() {
       *) resolved=$(command -v "$bin" 2>/dev/null) || continue ;;
     esac
     printf '%s|%s|%s\n' "$ch" "$resolved" "$udd"
-    break
   done
 }
 
@@ -169,8 +169,25 @@ running_as_plugin() {
   return 1
 }
 
-# Prints the path of the first config that configures chrome-devtools with
-# --autoConnect. Prints nothing when none does.
+# config_has_server FILE — exit 0 when FILE names chrome-devtools and
+# --autoConnect, in either spelling the server accepts. The leading dashes keep
+# --no-autoConnect out.
+config_has_server() {
+  grep -q 'chrome-devtools' "$1" 2>/dev/null &&
+    grep -qE -e '--(autoConnect|auto-connect)' "$1" 2>/dev/null
+}
+
+# config_channel FILE — prints the --channel of FILE's chrome-devtools entry, or
+# stable, the server's default. An args array ends at its "]", so another
+# server's --channel is not picked up.
+config_channel() {
+  c=$(LC_ALL=C tr -d ' \t\r\n' < "$1" 2>/dev/null |
+    LC_ALL=C sed -n 's/.*chrome-devtools[^]]*"--channel[=",]*\([a-z]*\)".*/\1/p')
+  printf '%s\n' "${c:-stable}"
+}
+
+# Prints "channel|path" for the first config that configures chrome-devtools
+# with --autoConnect. Prints nothing when none does.
 scan_config() {
   # Installed as a Claude Code plugin, the plugin's own manifest provides the
   # server and no config file is written. It counts only under Claude Code
@@ -179,39 +196,40 @@ scan_config() {
   # loads it, so counting it there reports a server that never starts.
   if [ "${CLAUDECODE:-}" = 1 ] && running_as_plugin; then
     f="$SCRIPT_DIR/../../../.claude-plugin/plugin.json"
-    if [ -f "$f" ] && grep -q 'chrome-devtools' "$f" 2>/dev/null &&
-       grep -q 'autoConnect' "$f" 2>/dev/null; then
-      printf '%s\n' "$(cd "$(dirname "$f")" && pwd)/plugin.json"
+    if [ -f "$f" ] && config_has_server "$f"; then
+      printf '%s|%s\n' "$(config_channel "$f")" "$(cd "$(dirname "$f")" && pwd)/plugin.json"
       return 0
     fi
   fi
-  for f in \
-    "./.mcp.json" \
+  set -- "./.mcp.json"
+  # Claude Code reads none of these, so under it they prove nothing.
+  [ "${CLAUDECODE:-}" = 1 ] || set -- "$@" \
     "./.vscode/mcp.json" \
     "./.cursor/mcp.json" \
     "./opencode.json" \
-    "$HOME/.config/opencode/opencode.json"
-  do
-    [ -f "$f" ] || continue
-    grep -q 'chrome-devtools' "$f" 2>/dev/null || continue
-    grep -q 'autoConnect' "$f" 2>/dev/null || continue
-    printf '%s\n' "$f"
+    "./opencode.jsonc" \
+    "$HOME/.config/opencode/opencode.json" \
+    "$HOME/.config/opencode/opencode.jsonc"
+  for f do
+    [ -f "$f" ] && config_has_server "$f" || continue
+    printf '%s|%s\n' "$(config_channel "$f")" "$f"
     return 0
   done
   f="${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json"
-  if [ -f "$f" ] && claude_config_has_server "$f"; then
-    printf '%s\n' "$f"
+  if [ -f "$f" ] && ch=$(claude_config_channel "$f"); then
+    printf '%s|%s\n' "${ch:-stable}" "$f"
     return 0
   fi
   return 1
 }
 
-# claude_config_has_server FILE — exit 0 when Claude Code's own config registers
-# chrome-devtools with --autoConnect at user scope (top-level mcpServers) or at
-# local scope for this directory (projects[<cwd>].mcpServers). The file holds
-# every project's local scope, so a grep would accept another project's entry;
-# it has to be parsed. Without node the file is not consulted.
-claude_config_has_server() {
+# claude_config_channel FILE — when Claude Code's own config registers
+# chrome-devtools with --autoConnect, at user scope (top-level mcpServers) or at
+# local scope for this directory (projects[<cwd>].mcpServers), prints that
+# entry's channel and exits 0. The file holds every project's local scope, so a
+# grep would accept another project's entry; it has to be parsed. Without node
+# the file is not consulted.
+claude_config_channel() {
   command -v node >/dev/null 2>&1 || return 1
   node -e '
     const fs=require("fs");
@@ -223,16 +241,23 @@ claude_config_has_server() {
     const norm=p=>{p=String(p).replace(/\\/g,"/").replace(/\/+$/,"");return win?p.toLowerCase():p};
     const here=new Set(dirs.concat(process.cwd()).map(norm));
     try{here.add(norm(fs.realpathSync(process.cwd())))}catch(e){}
-    const hit=s=>!!s&&typeof s==="object"&&Object.entries(s).some(([k,v])=>{
-      const t=k+JSON.stringify(v);return t.includes("chrome-devtools")&&t.includes("autoConnect")});
-    if(hit(doc.mcpServers))process.exit(0);
+    const look=s=>{
+      for(const [k,v] of Object.entries(s&&typeof s==="object"?s:{})){
+        const t=k+JSON.stringify(v);
+        if(!t.includes("chrome-devtools")||!/--(autoConnect|auto-connect)/.test(t))continue;
+        const m=t.match(/"--channel[=",]*([a-z]*)"/);
+        process.stdout.write(m?m[1]:"");
+        process.exit(0)}};
+    look(doc.mcpServers);
     for(const [k,p] of Object.entries(doc.projects||{})){
-      if(here.has(norm(k))&&p&&hit(p.mcpServers))process.exit(0)}
+      if(here.has(norm(k))&&p)look(p.mcpServers)}
     process.exit(1);
-  ' "$1" "$(pwd)" "$(pwd -P)" >/dev/null 2>&1
+  ' "$1" "$(pwd)" "$(pwd -P)" 2>/dev/null
 }
 
-# chrome_running PLATFORM CHROME_PATH — exit 0 when that exact binary is running.
+ere_quote() { printf '%s' "$1" | sed 's/[.[$^*+?(){}|]/\\&/g'; }
+
+# chrome_running PLATFORM CHROME_PATH CHANNEL — exit 0 when that binary is running.
 # Matching the resolved path, not the substring "chrom", keeps other Chromium
 # browsers, the MCP server itself, and any process whose arguments merely mention
 # chrome out of the verdict.
@@ -244,12 +269,25 @@ chrome_running() {
     fi
     return 1
   fi
+  re=$(ere_quote "$2")
+  if [ "$1" = linux ]; then
+    # The Linux launcher on PATH is a wrapper script; the process it execs is
+    # the browser binary under /opt/google.
+    case "${3:-}" in
+      stable) dir=chrome ;;
+      beta) dir=chrome-beta ;;
+      dev) dir=chrome-unstable ;;
+      canary) dir=chrome-canary ;;
+      *) dir="" ;;
+    esac
+    [ -z "$dir" ] || re="$re|$(ere_quote "$ROOT/opt/google/$dir/chrome")( |\$)"
+  fi
   if command -v pgrep >/dev/null 2>&1; then
-    pgrep -f "$(printf '%s' "$2" | sed 's/[.[$^*+?(){}|]/\\&/g')" >/dev/null 2>&1 && return 0
+    pgrep -f "$re" >/dev/null 2>&1 && return 0
     return 1
   fi
   if command -v ps >/dev/null 2>&1; then
-    ps ax 2>/dev/null | grep -v grep | grep -qF "$2" && return 0
+    ps ax 2>/dev/null | grep -v grep | grep -qE -e "$re" && return 0
   fi
   return 1
 }
@@ -337,7 +375,14 @@ main() {
   # Chrome discovery is unconditional: a missing runner is not evidence about
   # Chrome. STATUS precedence still tests RUNNER first, so this cannot change a
   # verdict — only the diagnostic fields.
-  hit=$(find_chrome "$PLATFORM" | sed -n '1p')
+  # The server attaches to the channel its config entry names, so probe that one;
+  # with it absent, or nothing configured, report the most-preferred install.
+  scan=$(scan_config) || scan="stable|none"
+  CONFIG_CHANNEL=${scan%%|*}
+  MCP_CONFIG_FILE=${scan#*|}
+  installed=$(find_chrome "$PLATFORM")
+  hit=$(printf '%s\n' "$installed" | grep -m1 "^$CONFIG_CHANNEL|") ||
+    hit=$(printf '%s\n' "$installed" | sed -n '1p')
   if [ -n "$hit" ]; then
     CHROME_CHANNEL=${hit%%|*}
     rest=${hit#*|}
@@ -349,10 +394,14 @@ main() {
 
   if [ "$CHROME_MAJOR" -ge "$CHROME_MIN_MAJOR" ]; then CHROME_OK=yes; else CHROME_OK=no; fi
 
-  MCP_CONFIG_FILE=$(scan_config) || MCP_CONFIG_FILE=""
-  if [ -n "$MCP_CONFIG_FILE" ]; then MCP_CONFIGURED=yes; else MCP_CONFIGURED=no; MCP_CONFIG_FILE=none; fi
+  # An entry for a channel that is not installed cannot attach to the Chrome that
+  # is: MCP_CONFIG_FILE still names it, but it does not count as configured.
+  MCP_CONFIGURED=yes
+  if [ "$MCP_CONFIG_FILE" = none ]; then MCP_CONFIGURED=no
+  elif [ "$CHROME_PATH" != none ] && [ "$CHROME_CHANNEL" != "$CONFIG_CHANNEL" ]; then MCP_CONFIGURED=no
+  fi
 
-  if chrome_running "$PLATFORM" "$CHROME_PATH"; then CHROME_RUNNING=yes; else CHROME_RUNNING=no; fi
+  if chrome_running "$PLATFORM" "$CHROME_PATH" "$CHROME_CHANNEL"; then CHROME_RUNNING=yes; else CHROME_RUNNING=no; fi
   debug_port "$USER_DATA_DIR"
   if [ "$CHROME_RUNNING" = yes ]; then
     DEBUG_REACHABLE=$(debug_reachable "$DEBUG_PORT")
@@ -385,11 +434,9 @@ main() {
     printf 'STATUS=NOT_CONFIGURED\n'
   elif [ "$CHROME_RUNNING" = no ]; then
     printf 'STATUS=CHROME_NOT_RUNNING\n'
-  elif [ "$DEBUG_REACHABLE" = yes ]; then
-    printf 'STATUS=READY\n'
-  elif [ "$DEBUG_REACHABLE" = optin ] && [ "$PORT_FILE_FOUND" = yes ]; then
-    printf 'STATUS=READY\n'
-  elif [ "$DEBUG_REACHABLE" = unknown ] && [ "$PORT_FILE_FOUND" = yes ]; then
+  elif [ "$DEBUG_REACHABLE" != no ] && [ "$PORT_FILE_FOUND" = yes ]; then
+    # --autoConnect finds Chrome through DevToolsActivePort and nothing else, so
+    # an answer on 9222 without that file is some other program's.
     printf 'STATUS=READY\n'
   else
     printf 'STATUS=NEEDS_OPT_IN\n'

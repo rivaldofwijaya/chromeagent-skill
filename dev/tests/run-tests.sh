@@ -33,37 +33,23 @@ link_host_tool() {
   tool_name="$1"
   host_tool=$(host_tool_path "$tool_name") || return 1
   linker=$(host_tool_path ln) || return 1
-  if [ -n "$DLL_DIR" ]; then
-    host_dir=$(dirname "$host_tool")
-    if [ ! -f "$host_dir/msys-2.0.dll" ] && [ ! -f "$host_dir/cygwin1.dll" ]; then
-      # A native Windows program (pwsh, node): MSYS's `ln -s` would copy the
-      # bare .exe away from the runtime files beside it, so exec it in place.
-      rm -f "$SANDBOX/bin/$tool_name"
-      printf '#!/bin/sh\nexec "%s" "$@"\n' "$host_tool" > "$SANDBOX/bin/$tool_name"
-      chmod +x "$SANDBOX/bin/$tool_name"
-      return
-    fi
+  if [ -n "$ON_WINDOWS" ]; then
+    # MSYS `ln -s` copies, and a copied program cannot find the runtime files
+    # beside the original (Git for Windows 2.56.1.windows.2 fails outright), so
+    # exec the original in place.
+    rm -f "$SANDBOX/bin/$tool_name"
+    printf '#!/bin/sh\nexec "%s" "$@"\n' "$host_tool" > "$SANDBOX/bin/$tool_name"
+    chmod +x "$SANDBOX/bin/$tool_name"
+    return
   fi
   "$linker" -sf "$host_tool" "$SANDBOX/bin/$tool_name"
 }
 
-# MSYS2 / Git Bash / Cygwin: `ln -s` copies by default, and a copied tool
-# still needs the runtime DLLs beside the host binaries. Windows resolves DLLs
-# through PATH, so put a directory holding only those DLLs, no executables, on
-# the sandbox PATH; command lookup stays confined to $SANDBOX/bin.
-DLL_DIR=""
+# Set on MSYS2 / Git Bash / Cygwin.
+ON_WINDOWS=""
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)
-    DLL_DIR="$TMP_ROOT/dll"
-    if [ ! -d "$DLL_DIR" ]; then
-      host_sh=$(host_tool_path sh) || { echo "run-tests: no host sh" >&2; exit 1; }
-      host_bin=$(dirname "$host_sh")
-      rm -rf "$DLL_DIR.partial"
-      mkdir -p "$DLL_DIR.partial" &&
-        cp "$host_bin"/*.dll "$DLL_DIR.partial"/ &&
-        mv "$DLL_DIR.partial" "$DLL_DIR" ||
-        { echo "run-tests: cannot stage runtime DLLs from $host_bin" >&2; exit 1; }
-    fi
+    ON_WINDOWS=1
     # Resolved now, while the host PATH is still in force.
     HOST_SH_WIN=$(cygpath -w "$(host_tool_path sh)") ||
       { echo "run-tests: cannot resolve the host sh" >&2; exit 1; }
@@ -73,20 +59,20 @@ esac
 
 # win_dir DIR — DIR in Windows form (D:/x/y) on MSYS; unchanged elsewhere.
 win_dir() {
-  if [ -n "$DLL_DIR" ]; then (cd "$1" && pwd -W); else printf '%s\n' "$1"; fi
+  if [ -n "$ON_WINDOWS" ]; then (cd "$1" && pwd -W); else printf '%s\n' "$1"; fi
 }
 
 # ps_arg PATH — PATH as a native program such as pwsh receives it: MSYS
 # rewrites a /d/x argument to D:/x. Only the parent directory has to exist.
 ps_arg() {
-  if [ -n "$DLL_DIR" ]; then printf '%s/%s\n' "$(win_dir "$(dirname "$1")")" "$(basename "$1")"
+  if [ -n "$ON_WINDOWS" ]; then printf '%s/%s\n' "$(win_dir "$(dirname "$1")")" "$(basename "$1")"
   else printf '%s\n' "$1"; fi
 }
 
 # ps_path PATH — PATH as PowerShell prints a resolved path: Windows separators
 # on Windows. Compare with assert_contains_text, since \ is a grep escape.
 ps_path() {
-  if [ -n "$DLL_DIR" ]; then ps_arg "$1" | tr '/' '\\'; else printf '%s\n' "$1"; fi
+  if [ -n "$ON_WINDOWS" ]; then ps_arg "$1" | tr '/' '\\'; else printf '%s\n' "$1"; fi
 }
 
 # deny_writes DIR / allow_writes DIR — make DIR refuse new entries, and undo
@@ -96,7 +82,7 @@ ps_path() {
 # elevated Windows process (a CI runner) gets backup privileges from MSYS that
 # bypass the ACL. Callers skip rather than report a false failure.
 deny_writes() {
-  if [ -n "$DLL_DIR" ]; then
+  if [ -n "$ON_WINDOWS" ]; then
     MSYS2_ARG_CONV_EXCL='*' "$ICACLS" "$(win_dir "$1")" /deny "$USERNAME:(WD,AD,DC)" >/dev/null
   else
     chmod 500 "$1"
@@ -108,7 +94,7 @@ deny_writes() {
   fi
 }
 allow_writes() {
-  if [ -n "$DLL_DIR" ]; then
+  if [ -n "$ON_WINDOWS" ]; then
     MSYS2_ARG_CONV_EXCL='*' "$ICACLS" "$(win_dir "$1")" /remove:d "$USERNAME" >/dev/null
   else
     chmod 700 "$1"
@@ -139,10 +125,10 @@ sandbox_new() {
     done
   fi
   HOME="$SANDBOX/home"
-  PATH="$SANDBOX/bin${DLL_DIR:+:$DLL_DIR}"
+  PATH="$SANDBOX/bin"
   CHROMEAGENT_ROOT="$SANDBOX/root"
   export HOME PATH CHROMEAGENT_ROOT
-  if [ -n "$DLL_DIR" ]; then
+  if [ -n "$ON_WINDOWS" ]; then
     # Native Windows programs take the home directory from USERPROFILE, not
     # HOME; left alone it is the developer's real profile.
     USERPROFILE=$(win_dir "$HOME")
@@ -162,7 +148,7 @@ stub_cmd() {
   rm -f "$SANDBOX/bin/$1" "$SANDBOX/bin/$1.cmd"
   printf '#!/bin/sh\n%s\n' "$2" > "$SANDBOX/bin/$1"
   chmod +x "$SANDBOX/bin/$1"
-  if [ -n "$DLL_DIR" ]; then
+  if [ -n "$ON_WINDOWS" ]; then
     # PowerShell on Windows cannot run an extensionless script; it runs
     # NAME.cmd, as with the real npx.cmd, so hand that on to the sh stub.
     printf '@"%s" "%%~dp0%s" %%*\r\n' "$HOST_SH_WIN" "$1" > "$SANDBOX/bin/$1.cmd"
@@ -218,7 +204,7 @@ finish() {
 }
 
 mkdir -p "$TMP_ROOT"
-if [ -n "$DLL_DIR" ]; then
+if [ -n "$ON_WINDOWS" ]; then
   # An interrupted run can leave a deny_writes entry behind, which would make
   # the sandbox undeletable; reset the ACLs to inherited ones first.
   for sb in "$TMP_ROOT"/sb*; do
@@ -228,8 +214,8 @@ fi
 rm -rf "$TMP_ROOT"/sb* 2>/dev/null || true
 
 TOOL_TEMPLATE=""
-if [ -n "$DLL_DIR" ]; then
-  # Process creation is slow on Windows, so link the real tools once, into a
+if [ -n "$ON_WINDOWS" ]; then
+  # Process creation is slow on Windows, so write the launchers once, into a
   # template every sandbox copies, rebuilt each run so it tracks the host.
   HOST_CP=$(host_tool_path cp) || { echo "run-tests: no host cp" >&2; exit 1; }
   rm -rf "$TMP_ROOT/tools"

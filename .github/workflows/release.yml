@@ -35,11 +35,12 @@ jobs:
           set -eu
           version="$RELEASE_TAG"
           # The repository has no dist/ directory; build in the runner's temp space.
-          staging="$RUNNER_TEMP/chromeagent-skill"
+          # The folder is named after the skill, as the Agent Skills spec requires.
+          staging="$RUNNER_TEMP/chromeagent"
           mkdir -p "$staging"
           cp -R skills/chromeagent/. "$staging/"
           cp README.md LICENSE SECURITY.md "$staging/"
-          (cd "$RUNNER_TEMP" && zip -qr "chromeagent-skill-${version}.zip" chromeagent-skill)
+          (cd "$RUNNER_TEMP" && zip -qr "chromeagent-skill-${version}.zip" chromeagent)
           ls -l "$RUNNER_TEMP"
 
       - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
