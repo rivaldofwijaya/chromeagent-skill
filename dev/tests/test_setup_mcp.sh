@@ -287,7 +287,7 @@ fi
 test_case "setup: a merge keeps the config's file mode"
 stub_cmd uname 'echo Darwin'
 stub_cmd npx 'exit 0'
-if [ -n "$DLL_DIR" ]; then
+if [ -n "$ON_WINDOWS" ]; then
   _skip "Windows files have no POSIX mode"
 elif link_host_tool node; then
   for mode in 600 640; do

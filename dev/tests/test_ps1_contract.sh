@@ -145,18 +145,18 @@ unset CHROMEAGENT_FAKE_CHROME
 test_case "ps1: the configured channel is the one probed, and an absent one does not count"
 link_host_tool pwsh
 stub_cmd npx 'exit 0'
-export ProgramFiles=pf
+# Not ProgramFiles: Windows resets it when a 64-bit process starts.
 export LOCALAPPDATA=lad
-mkdir -p "$CHROMEAGENT_ROOT/pf/Google/Chrome Beta/Application" "$CHROMEAGENT_ROOT/pf/Google/Chrome/Application"
-printf '%s\n' beta > "$CHROMEAGENT_ROOT/pf/Google/Chrome Beta/Application/chrome.exe"
-printf '%s\n' stable > "$CHROMEAGENT_ROOT/pf/Google/Chrome/Application/chrome.exe"
+mkdir -p "$CHROMEAGENT_ROOT/lad/Google/Chrome Beta/Application" "$CHROMEAGENT_ROOT/lad/Google/Chrome/Application"
+printf '%s\n' beta > "$CHROMEAGENT_ROOT/lad/Google/Chrome Beta/Application/chrome.exe"
+printf '%s\n' stable > "$CHROMEAGENT_ROOT/lad/Google/Chrome/Application/chrome.exe"
 printf '%s\n' '{"mcpServers":{"chrome-devtools":{"command":"npx","args":["--autoConnect","--channel","beta"]}}}' > "$SANDBOX/project/.mcp.json"
 out=$(run_ps1)
 assert_kv CHROME_CHANNEL beta "$out"
 assert_kv MCP_CONFIGURED yes "$out"
-rm "$CHROMEAGENT_ROOT/pf/Google/Chrome Beta/Application/chrome.exe"
+rm "$CHROMEAGENT_ROOT/lad/Google/Chrome Beta/Application/chrome.exe"
 out=$(run_ps1)
-unset ProgramFiles LOCALAPPDATA
+unset LOCALAPPDATA
 assert_kv CHROME_CHANNEL stable "$out"
 assert_kv MCP_CONFIGURED no "$out"
 
