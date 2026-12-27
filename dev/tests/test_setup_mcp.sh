@@ -266,6 +266,92 @@ else
   _fail "host node unavailable"
 fi
 
+test_case "setup: a kebab-case --auto-connect entry is not taken for a fallback"
+stub_cmd uname 'echo Darwin'
+stub_cmd npx 'exit 0'
+if link_host_tool node; then
+  f="$SANDBOX/project/.mcp.json"
+  printf '%s\n' '{"mcpServers":{"chrome-devtools":{"command":"npx","args":["chrome-devtools-mcp@latest","--auto-connect"]}}}' > "$f"
+  out=$(run_setup --agent claude)
+  rc=$?
+  assert_setup_rc 0 "$rc"
+  assert_contains 'autoConnect' "$(cat "$f")"
+  printf '%s\n' '{"mcpServers":{"chrome-devtools":{"command":"npx","args":["chrome-devtools-mcp@latest","--no-auto-connect"]}}}' > "$f"
+  out=$(run_setup --agent claude)
+  rc=$?
+  assert_setup_rc 3 "$rc"
+else
+  _fail "host node unavailable"
+fi
+
+test_case "setup: a merge keeps the config's file mode"
+stub_cmd uname 'echo Darwin'
+stub_cmd npx 'exit 0'
+if [ -n "$DLL_DIR" ]; then
+  _skip "Windows files have no POSIX mode"
+elif link_host_tool node; then
+  for mode in 600 640; do
+    printf '%s\n' '{"mcpServers":{"other":{"command":"x","env":{"TOKEN":"t"}}}}' > "$SANDBOX/project/.mcp.json"
+    chmod "$mode" "$SANDBOX/project/.mcp.json"
+    before=$(ls -l "$SANDBOX/project/.mcp.json" | cut -c1-10)
+    run_setup --agent claude >/dev/null
+    after=$(ls -l "$SANDBOX/project/.mcp.json" | cut -c1-10)
+    if [ "$before" = "$after" ]; then _ok "mode $mode kept"; else _fail "mode went from $before to $after"; fi
+  done
+else
+  _fail "host node unavailable"
+fi
+
+test_case "setup: the restart line is printed only when a config was written"
+stub_cmd uname 'echo Darwin'
+stub_cmd npx 'exit 0'
+if link_host_tool node; then
+  assert_contains 'restart your agent' "$(run_setup --agent claude)"
+  printf '%s\n' '{broken' > "$SANDBOX/project/opencode.json"
+  assert_not_contains 'restart your agent' "$(run_setup --agent opencode)"
+  # auto writes the Claude config even though the OpenCode one is invalid.
+  assert_contains 'restart your agent' "$(run_setup --agent auto)"
+else
+  _fail "host node unavailable"
+fi
+
+test_case "setup opencode: a lone opencode.jsonc is left for a manual merge"
+stub_cmd uname 'echo Darwin'
+stub_cmd npx 'exit 0'
+printf '%s\n' '{ /* mine */ "mcp": {} }' > "$SANDBOX/project/opencode.jsonc"
+before=$(cat "$SANDBOX/project/opencode.jsonc")
+for agent in opencode auto; do
+  out=$(run_setup --agent "$agent")
+  rc=$?
+  assert_setup_rc 3 "$rc"
+  assert_contains 'merge this entry by hand' "$out"
+  assert_contains 'autoConnect' "$out"
+done
+if [ "$(cat "$SANDBOX/project/opencode.jsonc")" = "$before" ]; then _ok "opencode.jsonc untouched"; else _fail "opencode.jsonc was changed"; fi
+if [ ! -e "$SANDBOX/project/opencode.json" ] && [ ! -e "$SANDBOX/project/.mcp.json" ]; then _ok "no second config created"; else _fail "a second config was created"; fi
+
+test_case "setup opencode: an entry under V2's mcp.servers is guarded and updated in place"
+stub_cmd uname 'echo Darwin'
+stub_cmd npx 'exit 0'
+if link_host_tool node; then
+  f="$SANDBOX/project/opencode.json"
+  printf '%s\n' '{"mcp":{"servers":{"chrome-devtools":{"type":"local","command":["npx","chrome-devtools-mcp@1.12.0","--browserUrl=http://127.0.0.1:9222"]}}}}' > "$f"
+  before=$(cat "$f")
+  out=$(run_setup --agent opencode)
+  rc=$?
+  assert_setup_rc 3 "$rc"
+  if [ "$(cat "$f")" = "$before" ]; then _ok "V2 fallback left untouched"; else _fail "V2 fallback was changed"; fi
+  run_setup --agent opencode --force >/dev/null
+  body=$(cat "$f")
+  assert_contains 'autoConnect' "$body"
+  assert_not_contains 'browserUrl' "$body"
+  assert_not_contains '"enabled"' "$body"
+  n=$(printf '%s\n' "$body" | grep -c '"chrome-devtools"')
+  if [ "$n" -eq 1 ]; then _ok "single chrome-devtools entry"; else _fail "entry count $n"; fi
+else
+  _fail "host node unavailable"
+fi
+
 test_case "setup claude: invalid --channel is a usage error"
 stub_cmd uname 'echo Darwin'
 out=$(run_setup --agent claude --channel nightly)

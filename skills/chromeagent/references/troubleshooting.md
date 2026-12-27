@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Run `sh /path/to/chromeagent-skill/scripts/preflight.sh` (or `pwsh -File /path/to/chromeagent-skill/scripts/preflight.ps1`) from the project root and match the `STATUS=` line.
+Run `sh /path/to/chromeagent/scripts/preflight.sh` (or `pwsh -File /path/to/chromeagent/scripts/preflight.ps1`) from the project root and match the `STATUS=` line.
 Preflight emits a verdict and exits 0; use `STATUS`, not the process exit code.
 
 ## `NODE_MISSING`
@@ -11,15 +11,17 @@ No `npx`, `bunx`, `pnpm`, or global `chrome-devtools-mcp`.
 - Windows: `winget install OpenJS.NodeJS.LTS` (or `choco install nodejs-lts`)
 - Linux: your distro package, or `nvm install --lts`
 
-Then re-run preflight. If you cannot install Node, `bunx` or `pnpm dlx` work:
-`sh /path/to/chromeagent-skill/scripts/setup-mcp.sh --agent auto --runner "bunx"`. Setup picks up
-`bunx`, `pnpm`, or a globally installed `chrome-devtools-mcp` on its own when `npx` is absent;
+Then re-run preflight. The server is a Node program, so the other runners do not replace Node. Setup
+picks up `bunx`, `pnpm`, or a globally installed `chrome-devtools-mcp` on its own when `npx` is absent;
 `--runner` is only for overriding that choice.
 
 ## `CHROME_MISSING`
 
 No Chrome or Chromium was found in the standard locations for your platform. Install Google Chrome,
 or if it lives somewhere unusual, use the `--browserUrl` fallback below.
+
+WSL is probed as Linux, so Chrome installed on Windows is not found from there. Run the agent natively
+on Windows, with the `.ps1` scripts, to drive it.
 
 ## `CHROME_TOO_OLD`
 
@@ -36,8 +38,8 @@ Update Chrome (Menu → Help → About Google Chrome), or use a fallback:
 
 ## `NOT_CONFIGURED`
 
-No `chrome-devtools` entry with `--autoConnect` in any scanned config. Run `sh /path/to/chromeagent-skill/scripts/setup-mcp.sh --agent auto`, then **restart your agent**. MCP config is read at startup.
-On native Windows, use `pwsh -File /path/to/chromeagent-skill/scripts/setup-mcp.ps1 -Agent auto` instead. Pass any reported beta/dev/canary channel as described in `references/setup.md`.
+No `chrome-devtools` entry with `--autoConnect` in any scanned config. Run `sh /path/to/chromeagent/scripts/setup-mcp.sh --agent auto`, then **restart your agent**. MCP config is read at startup.
+On native Windows, use `pwsh -File /path/to/chromeagent/scripts/setup-mcp.ps1 -Agent auto` instead. Pass any reported beta/dev/canary channel as described in `references/setup.md`.
 
 Under Claude Code (`CLAUDECODE=1`), a plugin install counts first: the plugin's own
 `.claude-plugin/plugin.json` provides the server, so no config file exists to find. It counts only
@@ -45,10 +47,14 @@ when the scripts run from Claude Code's plugins directory (`~/.claude/plugins/`,
 `$CLAUDE_CONFIG_DIR/plugins/`); the same manifest in a git clone is not loaded by anything, so it
 does not count. Then scanned, in
 order: `./.mcp.json`, `./.vscode/mcp.json`, `./.cursor/mcp.json`, `./opencode.json`,
-`~/.config/opencode/opencode.json`, then Claude Code's
+`./opencode.jsonc`, `~/.config/opencode/opencode.json`, `~/.config/opencode/opencode.jsonc` (under
+Claude Code only `./.mcp.json` of these, the one it reads), then Claude Code's
 `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json`): its user-scope servers, and its local-scope
 servers for the current directory only, as `claude mcp add -s user` and `claude mcp add` write them.
 That last file is parsed with Node, so without Node a server registered only there is not seen.
+
+`NOT_CONFIGURED` with a path in `MCP_CONFIG_FILE` means the entry there names a Chrome channel that is
+not installed. See the channel notes in `references/setup.md`.
 
 ## Config was written to the wrong directory
 
@@ -76,7 +82,7 @@ back to `--autoConnect`.
 
 Fix: preserve a copy of the existing file, repair its JSON or permissions, then rerun setup. On
 POSIX without Node, merge the printed `chrome-devtools` entry by hand, or install Node and rerun.
-On Windows, rerun `pwsh -File /path/to/chromeagent-skill/scripts/setup-mcp.ps1 -Agent auto` after repairing the file. Exit 3 is a setup failure on either platform; it is not only the manual-merge case. Restart the agent after
+On Windows, rerun `pwsh -File /path/to/chromeagent/scripts/setup-mcp.ps1 -Agent auto` after repairing the file. Exit 3 is a setup failure on either platform; it is not only the manual-merge case. Restart the agent after
 a successful setup.
 
 ## `CHROME_NOT_RUNNING`
@@ -86,8 +92,9 @@ Open Chrome normally (no special flags) and re-run preflight.
 ## `NEEDS_OPT_IN`
 
 Chrome is running but is not exposing a debugging endpoint. Open
-`chrome://inspect/#remote-debugging` and click **Allow**. It is a one-time per-profile choice, and
-you can revoke it from the same page. Nothing automates this; it is a deliberate human gate.
+`chrome://inspect/#remote-debugging` and allow remote debugging there. It is a one-time per-profile choice, and
+you can revoke it from the same page. Nothing automates this; it is a deliberate human gate. It is
+separate from the **Allow** dialog Chrome shows each time the server connects.
 
 If you already allowed it: fully quit Chrome (not just the window) and reopen it, then re-run
 preflight.
@@ -109,6 +116,13 @@ than 9222. The checks that do work:
 
 Preflight reports this state as `DEBUG_REACHABLE=optin`.
 
+## `READY` but `list_pages` fails
+
+Chrome asks the user to allow every new debugging session, on top of the `chrome://inspect` opt-in, and
+preflight cannot see that dialog. Look for it in Chrome (it can sit behind another window), click
+**Allow**, and call `list_pages` again. If no dialog appears, the endpoint may not be Chrome's: see the
+stale-file case under "Other `READY` checks", or quit and reopen Chrome.
+
 ## `READY` but the MCP tools are absent from the session
 
 **Symptom:** Preflight reports `STATUS=READY`, but this agent session has no `chrome-devtools` tools.
@@ -117,11 +131,15 @@ Preflight reports this state as `DEBUG_REACHABLE=optin`.
 Preflight cannot see whether the agent's MCP client has loaded its tools. This is common immediately
 after setup writes the config.
 
-**Fix:** Reload or restart the MCP connection, wait for the tools to appear, then continue. The MCP
-server loads at agent startup.
+**Fix:** Restart the agent in this project. The MCP server loads at agent startup.
 
-If the tools still do not appear, the server may be exiting at startup, which preflight cannot see:
+If the tools still do not appear:
 
+- **Another agent's config.** Outside Claude Code, preflight accepts any agent's file. If
+  `MCP_CONFIG_FILE` is not one your agent reads, run setup with your own `--agent`.
+- **Not approved.** Claude Code asks before it uses a server from a project's `.mcp.json`. Check with
+  `claude mcp get chrome-devtools`; if it is pending or rejected, run `claude mcp reset-project-choices`,
+  restart, and approve it.
 - **Node too old.** `chrome-devtools-mcp` needs Node 20.19+, 22.12+, or 23+, and exits with
   `does not support Node <version>` otherwise. Preflight only checks that a runner exists. Run
   `node --version`; upgrade to the current LTS if it is older.
@@ -134,11 +152,13 @@ If the tools still do not appear, the server may be exiting at startup, which pr
   the normal value for a `chrome://inspect` opt-in, whose endpoint is WebSocket-only. It reports
   `READY` only when Chrome's `DevToolsActivePort` file is also present, so the two together are the
   evidence; the real connection remains the final test. `DEBUG_REACHABLE=yes` means the classic
-  `--remote-debugging-port` launch, which does serve `/json/version` over plain HTTP.
+  `--remote-debugging-port` launch, which does serve `/json/version` over plain HTTP. Without the port
+  file that is some other program or a separate debugging Chrome, which `--autoConnect` never attaches
+  to, so the verdict stays `NEEDS_OPT_IN`.
 - An uncommon false `READY` can occur if `DevToolsActivePort` is stale. Chrome does not delete the
   file when opt-in is revoked, and preflight trusts line 1 both as the port to probe and as the port-file
-  corroboration. If an unrelated listener occupies that port and returns any non-200 response, preflight
-  sees `DEBUG_REACHABLE=optin` plus the port file and reports `STATUS=READY`, even though Chrome is not
+  corroboration. If an unrelated listener occupies that port and returns any response, preflight
+  sees that plus the port file and reports `STATUS=READY`, even though Chrome is not
   serving DevTools there. `READY` validates local conditions only; the real connection remains the final
   test. To tell, run `lsof -nP -iTCP:<DEBUG_PORT> -sTCP:LISTEN` (on Windows, the
   `Get-NetTCPConnection` command in the `NEEDS_OPT_IN` section) and confirm the listener is a Google
@@ -151,8 +171,8 @@ If the tools still do not appear, the server may be exiting at startup, which pr
 - Preflight reports `DEBUG_REACHABLE=unknown` on machines with no `curl`, `wget`, or `node` to probe
   with. If a port file existed it still reports `READY` and lets the real connection be the test,
   so a failure here means the endpoint genuinely is not answering. Re-do the opt-in.
-- Non-stable Chrome keeps its profile elsewhere. Check `CHROME_CHANNEL`; if it is not `stable`,
-  re-run setup with `--channel beta|dev|canary`.
+- Non-stable Chrome keeps its profile elsewhere. Check `CHROME_CHANNEL`; if it is not the Chrome you
+  use, re-run setup with `--channel beta|dev|canary`, or without `--channel` for stable.
 - If `CHROME_CHANNEL=chromium`, do not pass `--channel chromium` to `setup-mcp.sh` or `-Channel
   chromium` to `setup-mcp.ps1`; neither setup CLI accepts it. Use the `--browserUrl` fallback or a
   supported Chrome channel instead.

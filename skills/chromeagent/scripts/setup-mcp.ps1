@@ -3,6 +3,7 @@
 # argv (especially a literal --) before the setup-mcp usage parser can run.
 $ErrorActionPreference = 'Stop'
 $script:ExitCode = 0
+$script:Wrote = $false
 # Pinned rather than @latest, for the reason given in setup-mcp.sh. Keep it equal
 # to CDM_PACKAGE there and the pin in .claude-plugin/plugin.json.
 $CdmPackage = 'chrome-devtools-mcp@1.12.0'
@@ -252,7 +253,7 @@ function Assert-Replaceable([System.Collections.IDictionary]$Servers, [string]$P
   if ($Force -or -not $Servers.Contains('chrome-devtools')) { return }
   $old = $Servers['chrome-devtools']
   if (-not ($old -is [System.Collections.IDictionary])) { return }
-  if (($old | ConvertTo-Json -Depth 12 -Compress) -cnotmatch 'autoConnect') {
+  if (($old | ConvertTo-Json -Depth 12 -Compress) -cnotmatch '--(autoConnect|auto-connect)') {
     throw "setup-mcp: $Path already has a chrome-devtools entry without --autoConnect; not replacing it (pass -Force to replace it)"
   }
 }
@@ -338,10 +339,30 @@ function Write-Claude {
     return
   }
   Write-Info "setup-mcp: $(if ($hadFile) { 'merged chrome-devtools into' } else { 'wrote' }) $target"
+  $script:Wrote = $true
 }
 
 function Write-Opencode {
   $target = Join-Path $resolvedOutDir 'opencode.json'
+  $jsonc = Join-Path $resolvedOutDir 'opencode.jsonc'
+  if ((Test-Path -LiteralPath $jsonc -PathType Leaf) -and -not (Test-Path -LiteralPath $target)) {
+    $r = Get-RunnerParts
+    $snippet = [ordered]@{
+      '$schema' = 'https://opencode.ai/config.json'
+      mcp = [ordered]@{
+        'chrome-devtools' = [ordered]@{
+          type    = 'local'
+          enabled = $true
+          command = @($r.Command) + @($r.Args) + @(Get-ServerArgs $r.Command)
+        }
+      }
+    }
+    Write-Info "setup-mcp: $jsonc may hold comments, which a rewrite would drop, so it was left untouched."
+    Write-Info 'setup-mcp: please merge this entry by hand:'
+    Write-Info ($snippet | ConvertTo-Json -Depth 12)
+    Set-ExitCode 3
+    return
+  }
   $targetItem = Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
   if (($null -ne $targetItem) -and ($targetItem.LinkType -eq 'SymbolicLink')) {
     Write-ErrorLine "setup-mcp: refusing to write through symlink $target"
@@ -363,12 +384,17 @@ function Write-Opencode {
         -not ($doc['mcp'] -is [System.Collections.IDictionary])) {
       $doc['mcp'] = [ordered]@{}
     }
-    Assert-Replaceable $doc['mcp'] $target
-    $doc['mcp']['chrome-devtools'] = [ordered]@{
-      type    = 'local'
-      enabled = $true
-      command = @($r.Command) + @($r.Args) + @(Get-ServerArgs $r.Command)
-    }
+    # An entry already under OpenCode V2's mcp.servers is updated there: V2
+    # prefers it, so a second one under mcp would be ignored.
+    $servers = $doc['mcp']
+    $v2 = ($servers['servers'] -is [System.Collections.IDictionary]) -and
+          ($servers['servers']['chrome-devtools'] -is [System.Collections.IDictionary])
+    if ($v2) { $servers = $servers['servers'] }
+    Assert-Replaceable $servers $target
+    $entry = [ordered]@{ type = 'local' }
+    if (-not $v2) { $entry['enabled'] = $true }  # V2 spells it "disabled"
+    $entry['command'] = @($r.Command) + @($r.Args) + @(Get-ServerArgs $r.Command)
+    $servers['chrome-devtools'] = $entry
   } catch {
     Write-ErrorLine $_.Exception.Message
     Set-ExitCode 3
@@ -382,6 +408,7 @@ function Write-Opencode {
     return
   }
   Write-Info "setup-mcp: $(if ($hadFile) { 'merged chrome-devtools into' } else { 'wrote' }) $target"
+  $script:Wrote = $true
 }
 
 function Get-DetectedAgents {
@@ -393,7 +420,8 @@ function Get-DetectedAgents {
     $found += 'claude'
   }
   $opencodeConfigPath = Join-Path $resolvedOutDir 'opencode.json'
-  if (Test-Path -LiteralPath $opencodeConfigPath -PathType Leaf) {
+  if ((Test-Path -LiteralPath $opencodeConfigPath -PathType Leaf) -or
+      (Test-Path -LiteralPath "${opencodeConfigPath}c" -PathType Leaf)) {
     $found += 'opencode'
   }
   if (-not $found) { $found = @('claude') }
@@ -408,7 +436,7 @@ try {
       'opencode' { Write-Opencode }
     }
   }
-  Write-Info 'setup-mcp: restart your agent so it loads the MCP server.'
+  if ($script:Wrote) { Write-Info 'setup-mcp: restart your agent so it loads the MCP server.' }
   exit $script:ExitCode
 } catch {
   Write-ErrorLine $_.Exception.Message

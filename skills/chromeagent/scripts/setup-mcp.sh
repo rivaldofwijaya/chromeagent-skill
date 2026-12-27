@@ -183,10 +183,13 @@ EOF
 
 # merge_json_with_node FILE KEY ENTRY_JSON FORCE [SCHEMA_URL]
 # Sets FILE's KEY["chrome-devtools"] to ENTRY_JSON, keeping everything else, and
-# sets "$schema" when SCHEMA_URL is given. An existing chrome-devtools entry
-# without --autoConnect is a fallback someone configured on purpose
-# (--browserUrl, --isolated); it is replaced only when FORCE is yes. Writes through a temp file and a
-# rename, so a failure leaves the original untouched.
+# sets "$schema" when SCHEMA_URL is given. An entry already under OpenCode V2's
+# mcp.servers is updated there: V2 prefers it, so a second one under mcp would
+# be ignored. An existing chrome-devtools entry without --autoConnect is a
+# fallback someone configured on purpose (--browserUrl, --isolated); it is
+# replaced only when FORCE is yes. Writes through a temp file and a rename, so a
+# failure leaves the original untouched; the temp file takes the original's mode,
+# since the config can hold other servers' tokens.
 merge_json_with_node() {
   node -e '
     const fs=require("fs");
@@ -197,20 +200,26 @@ merge_json_with_node() {
       console.error("setup-mcp: "+file+" is not valid JSON; not modifying it");process.exit(3)}
     if(doc===null||typeof doc!=="object"||Array.isArray(doc)){
       console.error("setup-mcp: "+file+" must contain a JSON object at the root; not modifying it");process.exit(3)}
-    const old=doc[key]&&typeof doc[key]==="object"&&!Array.isArray(doc[key])?doc[key]["chrome-devtools"]:undefined;
-    if(force!=="yes"&&old&&typeof old==="object"&&!JSON.stringify(old).includes("autoConnect")){
+    const isMap=v=>!!v&&typeof v==="object"&&!Array.isArray(v);
+    const name="chrome-devtools";
+    if(!isMap(doc[key])) doc[key]={};
+    const v2=key==="mcp"&&isMap(doc.mcp.servers)&&isMap(doc.mcp.servers[name]);
+    const servers=v2?doc.mcp.servers:doc[key];
+    const old=servers[name];
+    if(force!=="yes"&&old&&typeof old==="object"&&!/--(autoConnect|auto-connect)/.test(JSON.stringify(old))){
       console.error("setup-mcp: "+file+" already has a chrome-devtools entry without --autoConnect; not replacing it (pass --force to replace it)");process.exit(3)}
     if(schema)doc.$schema=schema;
-    if(doc[key]===null||typeof doc[key]!=="object"||Array.isArray(doc[key])) doc[key]={};
-    doc[key]["chrome-devtools"]=JSON.parse(entry);
+    servers[name]=JSON.parse(entry);
+    if(v2)delete servers[name].enabled; // V2 spells it "disabled"
     const rendered=JSON.stringify(doc,null,2)+"\n";
     const tempFile=path.join(path.dirname(file),
       "."+path.basename(file)+".tmp-"+process.pid+"-"+Date.now()+"-"+Math.random().toString(16).slice(2));
     let fd=-1;
     let created=false;
     try{
-      fd=fs.openSync(tempFile,"wx");
+      fd=fs.openSync(tempFile,"wx",0o600);
       created=true;
+      fs.fchmodSync(fd,fs.statSync(file).mode&0o777);
       fs.writeFileSync(fd,rendered,"utf8");
       fs.closeSync(fd);
       fd=-1;
@@ -221,6 +230,11 @@ merge_json_with_node() {
       throw e;
     }
   ' "$@"
+}
+
+# print_manual_merge SNIPPET
+print_manual_merge() {
+  printf 'setup-mcp: please merge this entry by hand:\n%s\n' "$1"
 }
 
 # write_json_config TARGET KEY ENTRY_JSON SNIPPET [SCHEMA_URL]
@@ -238,6 +252,7 @@ write_json_config() {
   if [ ! -f "$target" ]; then
     if printf '%s\n' "$snippet" > "$target"; then
       printf 'setup-mcp: wrote %s\n' "$target"
+      WROTE=yes
       return 0
     fi
     printf 'setup-mcp: failed to write %s\n' "$target" >&2
@@ -247,14 +262,14 @@ write_json_config() {
   if command -v node >/dev/null 2>&1; then
     if merge_json_with_node "$target" "$key" "$entry" "$FORCE" $schema; then
       printf 'setup-mcp: merged chrome-devtools into %s\n' "$target"
+      WROTE=yes
       return 0
     fi
     return 3
   fi
 
   printf 'setup-mcp: %s already exists and Node is unavailable, so it was left untouched.\n' "$target"
-  printf 'setup-mcp: please merge this entry by hand:\n'
-  printf '%s\n' "$snippet"
+  print_manual_merge "$snippet"
   return 3
 }
 
@@ -301,6 +316,11 @@ EOF
 
 write_opencode() {
   cj=$(command_json)
+  if [ -f "$OUT_DIR/opencode.jsonc" ] && [ ! -e "$OUT_DIR/opencode.json" ]; then
+    printf 'setup-mcp: %s may hold comments, which a rewrite would drop, so it was left untouched.\n' "$OUT_DIR/opencode.jsonc"
+    print_manual_merge "$(opencode_snippet "$cj")"
+    return 3
+  fi
   entry=$(printf '{"type": "local", "enabled": true, "command": %s}' "$cj")
   write_json_config "$OUT_DIR/opencode.json" mcp "$entry" "$(opencode_snippet "$cj")" \
     https://opencode.ai/config.json
@@ -310,7 +330,7 @@ write_opencode() {
 detect_agents() {
   found=""
   { [ -f "$OUT_DIR/.mcp.json" ] || [ -d "$OUT_DIR/.claude" ]; } && found="$found claude"
-  [ -f "$OUT_DIR/opencode.json" ] && found="$found opencode"
+  { [ -f "$OUT_DIR/opencode.json" ] || [ -f "$OUT_DIR/opencode.jsonc" ]; } && found="$found opencode"
   [ -n "$found" ] || found=" claude"
   printf '%s\n' "${found# }"
 }
@@ -321,6 +341,7 @@ record_rc() {
 }
 
 rc_final=0
+WROTE=no
 case "$AGENT" in
   claude)
     write_claude || record_rc "$?"
@@ -337,5 +358,5 @@ case "$AGENT" in
     done
     ;;
 esac
-printf 'setup-mcp: restart your agent so it loads the MCP server.\n'
+[ "$WROTE" = no ] || printf 'setup-mcp: restart your agent so it loads the MCP server.\n'
 exit "$rc_final"

@@ -125,6 +125,41 @@ unset CHROMEAGENT_FAKE_CHROME
 assert_kv MCP_CONFIGURED no "$out"
 assert_status NOT_CONFIGURED "$out"
 
+test_case "ps1: the kebab-case --auto-connect counts"
+link_host_tool pwsh
+stub_cmd npx 'exit 0'
+export CHROMEAGENT_FAKE_CHROME="stable|C:/fake/chrome.exe|145.0.7300.20|C:/fake/UserData"
+printf '%s\n' '{"mcpServers":{"chrome-devtools":{"command":"npx","args":["--auto-connect"]}}}' > "$SANDBOX/project/.mcp.json"
+assert_kv MCP_CONFIGURED yes "$(run_ps1)"
+unset CHROMEAGENT_FAKE_CHROME
+
+test_case "ps1: under Claude Code another agent's config does not count"
+link_host_tool pwsh
+stub_cmd npx 'exit 0'
+export CHROMEAGENT_FAKE_CHROME="stable|C:/fake/chrome.exe|145.0.7300.20|C:/fake/UserData"
+printf '%s\n' '{"mcp":{"chrome-devtools":{"command":["npx","--autoConnect"]}}}' > "$SANDBOX/project/opencode.jsonc"
+assert_kv MCP_CONFIGURED yes "$(run_ps1)"
+assert_kv MCP_CONFIGURED no "$(CLAUDECODE=1 run_ps1)"
+unset CHROMEAGENT_FAKE_CHROME
+
+test_case "ps1: the configured channel is the one probed, and an absent one does not count"
+link_host_tool pwsh
+stub_cmd npx 'exit 0'
+export ProgramFiles=pf
+export LOCALAPPDATA=lad
+mkdir -p "$CHROMEAGENT_ROOT/pf/Google/Chrome Beta/Application" "$CHROMEAGENT_ROOT/pf/Google/Chrome/Application"
+printf '%s\n' beta > "$CHROMEAGENT_ROOT/pf/Google/Chrome Beta/Application/chrome.exe"
+printf '%s\n' stable > "$CHROMEAGENT_ROOT/pf/Google/Chrome/Application/chrome.exe"
+printf '%s\n' '{"mcpServers":{"chrome-devtools":{"command":"npx","args":["--autoConnect","--channel","beta"]}}}' > "$SANDBOX/project/.mcp.json"
+out=$(run_ps1)
+assert_kv CHROME_CHANNEL beta "$out"
+assert_kv MCP_CONFIGURED yes "$out"
+rm "$CHROMEAGENT_ROOT/pf/Google/Chrome Beta/Application/chrome.exe"
+out=$(run_ps1)
+unset ProgramFiles LOCALAPPDATA
+assert_kv CHROME_CHANNEL stable "$out"
+assert_kv MCP_CONFIGURED no "$out"
+
 run_setup_ps1() {
   (cd "$SANDBOX/project" && HOME="$HOME" pwsh -NoProfile -File "$REPO_ROOT/skills/chromeagent/scripts/setup-mcp.ps1" "$@" 2>&1)
 }
@@ -420,6 +455,41 @@ for agent in claude opencode; do
   assert_contains 'autoConnect' "$body"
   assert_not_contains 'browserUrl' "$body"
 done
+
+test_case "ps1 setup: a kebab-case --auto-connect entry is not taken for a fallback"
+link_host_tool pwsh
+stub_cmd npx 'exit 0'
+printf '%s\n' '{"mcpServers":{"chrome-devtools":{"command":"npx","args":["--auto-connect"]}}}' > "$SANDBOX/project/.mcp.json"
+out=$(run_setup_ps1 -Agent claude)
+rc=$?
+if [ "$rc" -eq 0 ]; then _ok "exit 0"; else _fail "expected exit 0, got $rc"; fi
+assert_contains 'restart your agent' "$out"
+
+test_case "ps1 setup: a lone opencode.jsonc is left for a manual merge"
+link_host_tool pwsh
+stub_cmd npx 'exit 0'
+printf '%s\n' '{ /* mine */ "mcp": {} }' > "$SANDBOX/project/opencode.jsonc"
+out=$(run_setup_ps1 -Agent auto)
+rc=$?
+if [ "$rc" -eq 3 ]; then _ok "exit 3"; else _fail "expected exit 3, got $rc"; fi
+assert_contains 'merge this entry by hand' "$out"
+assert_not_contains 'restart your agent' "$out"
+if [ ! -e "$SANDBOX/project/opencode.json" ] && [ ! -e "$SANDBOX/project/.mcp.json" ]; then _ok "no second config created"; else _fail "a second config was created"; fi
+
+test_case "ps1 setup: an entry under V2's mcp.servers is guarded and updated in place"
+link_host_tool pwsh
+stub_cmd npx 'exit 0'
+f="$SANDBOX/project/opencode.json"
+printf '%s\n' '{"mcp":{"servers":{"chrome-devtools":{"type":"local","command":["npx","--browserUrl=http://127.0.0.1:9222"]}}}}' > "$f"
+out=$(run_setup_ps1 -Agent opencode)
+rc=$?
+if [ "$rc" -eq 3 ]; then _ok "exit 3"; else _fail "expected exit 3, got $rc"; fi
+run_setup_ps1 -Agent opencode -Force >/dev/null
+body=$(cat "$f")
+assert_contains 'autoConnect' "$body"
+assert_not_contains 'browserUrl' "$body"
+n=$(printf '%s\n' "$body" | grep -c '"chrome-devtools"')
+if [ "$n" -eq 1 ]; then _ok "single chrome-devtools entry"; else _fail "entry count $n"; fi
 
 test_case "ps1 setup: writes opencode.json with a command array"
 link_host_tool pwsh

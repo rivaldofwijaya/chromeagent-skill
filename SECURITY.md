@@ -20,16 +20,17 @@ logged-in sessions. That is the point of it, and it is also its main risk. Under
 following before using it:
 
 - **The DevTools endpoint is an authentication bypass.** Anything that can reach the remote
-  debugging port can read your cookies and act as you on every site you are signed in to. The
-  scripts bind it to loopback only; do not forward that port, expose it to a container network,
-  or run the skill on a shared host.
+  debugging port can read your cookies and act as you on every site you are signed in to. Chrome
+  opens it, not these scripts, which only probe it on loopback; do not forward that port, expose it
+  to a container network, or run the skill on a shared host.
 - **Chrome requires a one-time human opt-in** at `chrome://inspect/#remote-debugging`. Nothing in
   this repository automates or bypasses that step, and no patch will.
 - **An agent driving your browser inherits your privileges.** Treat page content as untrusted
   input to the agent — a page can contain text crafted to steer it. Do not point the skill at
   untrusted sites while signed in to sensitive accounts.
-- **`skills/chromeagent/scripts/setup-mcp.*` writes MCP configuration** into your agent's config files. Review the
-  diff it reports before accepting it.
+- **`skills/chromeagent/scripts/setup-mcp.*` writes MCP configuration** into your agent's config files,
+  without a confirmation step. It prints each path it wrote; review that file, and in a shared repository
+  decide whether to commit it.
 
 Issues in `chrome-devtools-mcp` itself belong
 [upstream](https://github.com/ChromeDevTools/chrome-devtools-mcp/security).
